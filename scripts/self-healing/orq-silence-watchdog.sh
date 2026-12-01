@@ -160,8 +160,60 @@ elif [ -z "$SESSION_SEEN" ]; then
   eff=$(epoch_to_iso "$(( HB_EPOCH + WEDGE_SECONDS ))" || echo "+${WEDGE_HOURS}h")
   log "BOOTSTRAP: first run, no session-seen history for $TARGET. Assuming session alive as of $LAST_HB; wedge detection effective from $eff. (If it is already wedged now, this first window is lost.)"
 fi
+
+# --- Durable session-activity signal (fixes the 2026-09-14 sampling race). ---
+# heartbeat.json:status is a MUTABLE, last-writer-wins field. The daemon's
+# fast-checker filler overwrites it with "[watchdog] … idle session …" between
+# launchd samples (src/daemon/fast-checker.ts), and the session writes its own
+# status a few seconds AFTER its cron fires — i.e. after the :16/:46 sample. So
+# the session-written status is almost never the one sampled above, and
+# SESSION_SEEN can stall for hours on a perfectly healthy agent. On 2026-09-14
+# that stalled at a post-restart write and false-alarmed Mario at 9h.
+# The agent's own memory notes are a DURABLE, append-only signal the filler never
+# touches: heartbeat-respond appends to memory/<date>.md on every cycle. So the
+# newest memory-note mtime is "when the session last did real work". A wedged
+# session (tool-calls as text, not advancing) writes no memory, so its newest
+# note freezes and the wedge is STILL caught. Take the most recent of the two;
+# this can only make SESSION_SEEN fresher, never staler, so it cannot mask a real
+# wedge (memory advancing ⇒ session advancing ⇒ not wedged).
+MEM_DIR="${ORQ_WATCHDOG_MEM_DIR:-$FRAMEWORK_ROOT/orgs/unikprompt/agents/$TARGET/memory}"
+MEM_SEEN=0
+if [ -d "$MEM_DIR" ]; then
+  for f in "$MEM_DIR"/*.md; do
+    [ -e "$f" ] || continue   # unmatched glob stays literal -> skip
+    m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)   # BSD, then GNU
+    case "$m" in ''|*[!0-9]*) m=0 ;; esac
+    [ "$m" -gt "$MEM_SEEN" ] && MEM_SEEN="$m"
+  done
+fi
+if [ "$MEM_SEEN" -gt "${SESSION_SEEN:-0}" ]; then
+  SESSION_SEEN="$MEM_SEEN"
+  echo "$SESSION_SEEN" > "$SESSION_SEEN_FILE" 2>/dev/null || true
+fi
+
 WEDGE_STALE=$(( NOW - SESSION_SEEN ))
 WEDGE_STALE_H=$(( WEDGE_STALE / 3600 ))
+
+# --- Expired Claude CLI login: looks like a wedge, needs a different fix. ---
+# On 2026-11-27 -> 12-01 the CLI login expired. The process stayed alive, the
+# crons kept firing, and every turn died with "Login reached its time limit ·
+# Please run /login" / "Not logged in · run /login". That is indistinguishable
+# from a wedge by heartbeat alone, so this watchdog told Mario to
+# `restart --fresh` — which cannot help — and the fleet stayed down 4 days.
+# The agent's PTY stdout is the only place the cause is visible. It is a TUI
+# stream: the text is interleaved with cursor-movement escapes that can replace
+# the spaces, so strip the escapes AND all whitespace before matching.
+STDOUT_FILE="${ORQ_WATCHDOG_STDOUT_FILE:-$ROOT/logs/$TARGET/stdout.log}"
+LOGIN_TAIL_BYTES="${ORQ_WATCHDOG_LOGIN_TAIL_BYTES:-32768}"
+login_expired() {
+  [ -f "$STDOUT_FILE" ] || return 1
+  local esc
+  esc=$(printf '\033')
+  tail -c "$LOGIN_TAIL_BYTES" "$STDOUT_FILE" 2>/dev/null \
+    | LC_ALL=C sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" \
+    | LC_ALL=C tr -d ' \t\r\n' \
+    | LC_ALL=C grep -a -q -E 'Notloggedin|Loginreacheditstimelimit|Pleaserun/login'
+}
 
 # --- Decide: alarm or not, and with which message. ---
 MSG=""
@@ -183,7 +235,14 @@ elif [ "$WEDGE_STALE" -gt "$WEDGE_SECONDS" ]; then
   # WEDGED: the daemon keeps the heartbeat fresh, but the session has not run a
   # cycle in a long time (only [watchdog] fillers). Alive but stuck.
   SESSION_SEEN_ISO=$(epoch_to_iso "$SESSION_SEEN" || echo "?")
+  if login_expired; then
+    # Same symptom, different cause and a different fix: every turn dies at the
+    # login prompt, so a restart (fresh or not) changes nothing until the operator
+    # logs in again. And it is fleet-wide, not specific to $TARGET.
+    MSG="⚠️ Watchdog: el agente $TARGET está VIVO pero su SESIÓN no corre un ciclo hace ${WEDGE_STALE_H}h (umbral ${WEDGE_HOURS}h; último ciclo propio: $SESSION_SEEN_ISO). Causa: el LOGIN de Claude CLI venció (su stdout muestra 'Not logged in'). Afecta a TODOS los agentes Claude, no solo a este. Acción: en la terminal corré 'claude auth login' y DESPUÉS siriusos restart $TARGET (y los demás agentes Claude). Un restart sin hacer el login NO lo arregla."
+  else
   MSG="⚠️ Watchdog: el agente $TARGET está VIVO (el daemon actualiza su heartbeat) pero su SESIÓN no corre un ciclo hace ${WEDGE_STALE_H}h (umbral ${WEDGE_HOURS}h; último ciclo propio: $SESSION_SEEN_ISO). Probable traba (emite tool-calls como texto sin avanzar); el costo es igual a una caída. Acción: siriusos restart $TARGET --fresh (el proceso está VIVO, hay que reiniciarlo con sesión limpia; 'start' no alcanza acá)."
+  fi
 else
   log "OK: $TARGET heartbeat ${STALE_H}h old, last self-written status ${WEDGE_STALE_H}h old (umbrales ${STALE_HOURS}h / ${WEDGE_HOURS}h). last=$LAST_HB"
   rm -f "$STATE_FILE" 2>/dev/null || true   # healthy/recovered -> clear alert state
