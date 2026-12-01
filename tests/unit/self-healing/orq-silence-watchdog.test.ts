@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync } from 'fs';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, mkdirSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -19,6 +19,8 @@ let stateFile: string;
 let logFile: string;
 let userStopFile: string;
 let sessionSeenFile: string;
+let memDir: string;
+let stdoutFile: string;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'orq-wd-'));
@@ -27,6 +29,9 @@ beforeEach(() => {
   logFile = join(dir, 'wd.log');
   userStopFile = join(dir, '.user-stop'); // created only in the legit-silence test
   sessionSeenFile = join(dir, 'session-seen'); // wedge history; pre-seeded per wedge test
+  memDir = join(dir, 'memory'); // agent memory notes; empty by default (MEM_SEEN=0)
+  mkdirSync(memDir);
+  stdoutFile = join(dir, 'stdout.log'); // agent PTY output; created only in the login tests
   writeFileSync(hbFile, JSON.stringify({ agent: 'orquestador', last_heartbeat: HB_ISO }));
 });
 
@@ -34,6 +39,13 @@ beforeEach(() => {
 // or a session-written string) and last_heartbeat.
 function writeHb(status: string, iso = HB_ISO): void {
   writeFileSync(hbFile, JSON.stringify({ agent: 'orquestador', status, last_heartbeat: iso }));
+}
+
+// Drop a memory note whose mtime is the durable "session did real work" signal.
+function writeMem(mtimeEpoch: number, name = '2026-01-01.md'): void {
+  const p = join(memDir, name);
+  writeFileSync(p, '## cycle\n');
+  utimesSync(p, mtimeEpoch, mtimeEpoch); // atime, mtime in epoch seconds
 }
 
 afterEach(() => {
@@ -55,6 +67,8 @@ function run(nowEpoch: number, extra: Record<string, string> = {}): string {
       ORQ_WATCHDOG_LOG_FILE: logFile,
       ORQ_WATCHDOG_USER_STOP_FILE: userStopFile,
       ORQ_WATCHDOG_SESSION_SEEN_FILE: sessionSeenFile,
+      ORQ_WATCHDOG_MEM_DIR: memDir, // empty by default -> MEM_SEEN=0 -> no effect
+      ORQ_WATCHDOG_STDOUT_FILE: stdoutFile, // absent by default -> no login check
       ORQ_WATCHDOG_NOW_EPOCH: String(nowEpoch),
       ...extra,
     },
@@ -166,5 +180,95 @@ describe('orq-silence-watchdog', () => {
     expect(out).toMatch(/ALARM/);
     expect(out).toMatch(/start orquestador \(restart NO/);
     expect(out).not.toMatch(/--fresh/);
+  });
+
+  // ----- Memory signal: the durable session-activity fix for the 2026-09-14 race -----
+
+  it('sampling race (2026-09-14 regression): daemon status + stalled session-seen, but a recent memory note -> NOT wedged, OK', () => {
+    // Exactly the false positive that alarmed Mario: the status field happens to
+    // be a daemon "[watchdog]" filler at sample time and the session-seen tracker
+    // stalled hours ago — but the agent's memory shows it did real work 2h ago.
+    writeHb('[watchdog] orquestador alive — idle session 2026-01-01T00:00:00Z');
+    writeFileSync(sessionSeenFile, String(HB_EPOCH - 10 * H)); // tracker stalled 10h ago
+    writeMem(HB_EPOCH - 2 * H); // ...but memory advanced only 2h ago
+    const out = run(HB_EPOCH + 1 * H); // heartbeat fresh (1h)
+    expect(out).toMatch(/\bOK:/);
+    expect(out).not.toMatch(/ALARM/);
+    expect(out).not.toMatch(/would send/);
+  });
+
+  it('real wedge: daemon status + stalled session-seen AND no recent memory writes -> ALARM, restart --fresh', () => {
+    // A genuinely wedged session writes no memory, so the newest note freezes too.
+    // The memory signal must NOT mask this.
+    writeHb('[watchdog] orquestador alive — idle session 2026-01-01T00:00:00Z');
+    writeFileSync(sessionSeenFile, String(HB_EPOCH - 10 * H));
+    writeMem(HB_EPOCH - 11 * H); // last real work 11h before HB -> still frozen
+    const out = run(HB_EPOCH + 1 * H); // heartbeat fresh (1h); session ~11h stale
+    expect(out).toMatch(/ALARM/);
+    expect(out).toMatch(/DRY-RUN: would send/);
+    expect(out).toMatch(/VIVO/);
+    expect(out).toMatch(/restart orquestador --fresh/);
+  });
+
+  it('memory note fresher than a session-written status still resolves to healthy', () => {
+    // Belt-and-suspenders: even if the status logic and memory disagree, SESSION_SEEN
+    // takes the most recent, so a recently-active agent never false-alarms.
+    writeHb('[watchdog] orquestador alive — idle session 2026-01-01T00:00:00Z');
+    // no session-seen file (would bootstrap), memory shows work 1h ago
+    writeMem(HB_EPOCH - 1 * H);
+    const out = run(HB_EPOCH + 2 * H);
+    expect(out).not.toMatch(/ALARM/);
+  });
+
+  // ----- Expired CLI login: wedge symptom, different cause and fix (2026-12-01) -----
+
+  function wedge(): void {
+    writeHb('[watchdog] orquestador alive — idle session 2026-01-01T00:00:00Z');
+    writeFileSync(sessionSeenFile, String(HB_EPOCH - 10 * H));
+  }
+
+  it('wedge symptom + "Not logged in" in stdout -> ALARM names the login, not restart --fresh', () => {
+    wedge();
+    writeFileSync(stdoutFile, 'some output\r\n⏺ Login reached its time limit · Please run /login\r\nNot logged in · run /login\r\n');
+    const out = run(HB_EPOCH + 1 * H);
+    expect(out).toMatch(/ALARM/);
+    expect(out).toMatch(/DRY-RUN: would send/);
+    expect(out).toMatch(/LOGIN de Claude CLI venció/);
+    expect(out).toMatch(/claude auth login/);
+    expect(out).not.toMatch(/--fresh/);
+    expect(out).not.toMatch(/Probable traba/);
+  });
+
+  it('login text broken up by TUI cursor escapes is still detected', () => {
+    // The PTY stream positions words with CSI codes instead of spaces.
+    wedge();
+    writeFileSync(stdoutFile, '\x1b[?25l\x1b[HNot\x1b[5Glogged\x1b[12Gin\x1b[15G·\x1b[17Grun\x1b[21G/login\x1b[K');
+    const out = run(HB_EPOCH + 1 * H);
+    expect(out).toMatch(/LOGIN de Claude CLI venció/);
+    expect(out).not.toMatch(/--fresh/);
+  });
+
+  it('wedge symptom with a clean stdout -> still the tool-call wedge message', () => {
+    wedge();
+    writeFileSync(stdoutFile, '⏺ Ran 3 shell commands\r\n<invoke name="Bash">\r\n');
+    const out = run(HB_EPOCH + 1 * H);
+    expect(out).toMatch(/restart orquestador --fresh/);
+    expect(out).not.toMatch(/LOGIN de Claude CLI/);
+  });
+
+  it('login text older than the inspected tail is ignored (a past, already-fixed expiry)', () => {
+    wedge();
+    writeFileSync(stdoutFile, 'Not logged in · run /login\r\n' + 'x'.repeat(4096));
+    const out = run(HB_EPOCH + 1 * H, { ORQ_WATCHDOG_LOGIN_TAIL_BYTES: '1024' });
+    expect(out).toMatch(/restart orquestador --fresh/);
+    expect(out).not.toMatch(/LOGIN de Claude CLI/);
+  });
+
+  it('healthy agent with an old "Not logged in" in stdout -> OK, the login check never alarms on its own', () => {
+    writeHb('online — standby');
+    writeFileSync(stdoutFile, 'Not logged in · run /login\r\n');
+    const out = run(HB_EPOCH + 1 * H);
+    expect(out).toMatch(/\bOK:/);
+    expect(out).not.toMatch(/ALARM/);
   });
 });
