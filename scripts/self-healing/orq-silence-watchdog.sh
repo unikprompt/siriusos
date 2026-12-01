@@ -181,7 +181,11 @@ MEM_SEEN=0
 if [ -d "$MEM_DIR" ]; then
   for f in "$MEM_DIR"/*.md; do
     [ -e "$f" ] || continue   # unmatched glob stays literal -> skip
-    m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)   # BSD, then GNU
+    # GNU first, then BSD. The order matters: on GNU, `stat -f` means
+    # "filesystem status", so `stat -f %m FILE` prints filesystem info for FILE
+    # to stdout AND fails — chaining it first pollutes the captured value.
+    # BSD stat rejects `-c` outright with nothing on stdout, so GNU-first is clean.
+    m=$(stat -c %Y "$f" 2>/dev/null) || m=$(stat -f %m "$f" 2>/dev/null) || m=0
     case "$m" in ''|*[!0-9]*) m=0 ;; esac
     [ "$m" -gt "$MEM_SEEN" ] && MEM_SEEN="$m"
   done
