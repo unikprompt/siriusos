@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, mkdirSync, utimesSync } from 'fs';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, mkdirSync, utimesSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -21,6 +21,8 @@ let userStopFile: string;
 let sessionSeenFile: string;
 let memDir: string;
 let stdoutFile: string;
+let loginStateFile: string;
+let fakeClaude: string;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'orq-wd-'));
@@ -32,8 +34,24 @@ beforeEach(() => {
   memDir = join(dir, 'memory'); // agent memory notes; empty by default (MEM_SEEN=0)
   mkdirSync(memDir);
   stdoutFile = join(dir, 'stdout.log'); // agent PTY output; created only in the login tests
+  loginStateFile = join(dir, 'login-state'); // login-check throttle + previous verdict
+  fakeClaude = join(dir, 'fake-claude'); // stand-in CLI; created only in the login-expiry tests
   writeFileSync(hbFile, JSON.stringify({ agent: 'orquestador', last_heartbeat: HB_ISO }));
 });
+
+// Install a stand-in `claude` whose `auth status --json` prints `body` verbatim.
+// The real CLI is never called from tests: its answer depends on the machine.
+function fakeAuthStatus(body: string, exitCode = 0): void {
+  const out = join(dir, 'auth-status.out');
+  writeFileSync(out, body);
+  writeFileSync(fakeClaude, `#!/bin/bash\ncat "${out}"\nexit ${exitCode}\n`);
+  chmodSync(fakeClaude, 0o755);
+}
+
+// What `claude auth status --json` looks like for a subscription login.
+function authJson(loggedIn: boolean, loginExpiresAt: string | number | null): string {
+  return JSON.stringify({ loggedIn, authMethod: loggedIn ? 'claude.ai' : 'none', loginExpiresAt }, null, 2);
+}
 
 // Write heartbeat.json with an explicit status (daemon-written = "[watchdog] …",
 // or a session-written string) and last_heartbeat.
@@ -69,6 +87,11 @@ function run(nowEpoch: number, extra: Record<string, string> = {}): string {
       ORQ_WATCHDOG_SESSION_SEEN_FILE: sessionSeenFile,
       ORQ_WATCHDOG_MEM_DIR: memDir, // empty by default -> MEM_SEEN=0 -> no effect
       ORQ_WATCHDOG_STDOUT_FILE: stdoutFile, // absent by default -> no login check
+      // Off by default: the heartbeat tests must not depend on whether a real
+      // `claude` CLI (and a real login) exists on the machine running them.
+      ORQ_WATCHDOG_LOGIN_CHECK: '0',
+      ORQ_WATCHDOG_LOGIN_STATE_FILE: loginStateFile,
+      ORQ_WATCHDOG_CLAUDE_BIN: fakeClaude,
       ORQ_WATCHDOG_NOW_EPOCH: String(nowEpoch),
       ...extra,
     },
@@ -272,3 +295,145 @@ describe('orq-silence-watchdog', () => {
     expect(out).not.toMatch(/ALARM/);
   });
 });
+
+describe('orq-silence-watchdog: Claude CLI login expiry', () => {
+  const D = 24 * H;
+  const NOW = HB_EPOCH + 1 * H; // heartbeat is fresh, so only the login check can alert
+  const ON = { ORQ_WATCHDOG_LOGIN_CHECK: '1' };
+  const iso = (epoch: number) => new Date(epoch * 1000).toISOString(); // with milliseconds
+
+  it('login ends in 20 days (over the 7-day warning): OK, no alert', () => {
+    fakeAuthStatus(authJson(true, iso(NOW + 20 * D)));
+    const out = run(NOW, ON);
+    expect(out).toMatch(/LOGIN-CHECK OK:.*20d left/);
+    expect(out).not.toMatch(/would send/);
+    expect(existsSync(loginStateFile)).toBe(false);
+  });
+
+  it('warning window is 7 days by default: 8 days left is quiet, 6 days left warns', () => {
+    fakeAuthStatus(authJson(true, iso(NOW + 8 * D + H)));
+    expect(run(NOW, ON)).not.toMatch(/would send/);
+    fakeAuthStatus(authJson(true, iso(NOW + 6 * D + H)));
+    expect(run(NOW, ON)).toMatch(/DRY-RUN: text: .*vence en 6d 1h/);
+  });
+
+  it('login ends in 3 days: warns ahead, naming the date and claude auth login', () => {
+    fakeAuthStatus(authJson(true, iso(NOW + 3 * D + 2 * H)));
+    const out = run(NOW, ON);
+    expect(out).toMatch(/LOGIN-ALARM: Claude CLI login is expiring/);
+    expect(out).toMatch(/DRY-RUN: text: .*vence en 3d 2h/);
+    expect(out).toMatch(/claude auth login/);
+    // The target agent is healthy and still reported as such: the two are independent.
+    expect(out).toMatch(/\bOK: orquestador/);
+  });
+
+  it('accepts the end date as epoch milliseconds, epoch seconds or a bare date', () => {
+    for (const value of [(NOW + 2 * D) * 1000, NOW + 2 * D, iso(NOW + 2 * D).slice(0, 10)]) {
+      rmSync(loginStateFile, { force: true });
+      fakeAuthStatus(authJson(true, value));
+      expect(run(NOW, ON), String(value)).toMatch(/LOGIN-ALARM: Claude CLI login is expiring/);
+    }
+  });
+
+  it('logged out: alerts at once that the login expired, even though the CLI exits non-zero', () => {
+    fakeAuthStatus(authJson(false, null), 1);
+    const out = run(NOW, ON);
+    expect(out).toMatch(/LOGIN-ALARM: Claude CLI login is expired/);
+    expect(out).toMatch(/DRY-RUN: text: .*LOGIN de Claude CLI está vencido/);
+    expect(out).toMatch(/claude auth login/);
+  });
+
+  it('logged in with no end date (token or API-key auth): OK, no alert', () => {
+    fakeAuthStatus(authJson(true, null));
+    const out = run(NOW, ON);
+    expect(out).toMatch(/LOGIN-CHECK OK:.*no end date/);
+    expect(out).not.toMatch(/would send/);
+  });
+
+  it('expiring: reminds once a day, not on every 30-min tick', () => {
+    fakeAuthStatus(authJson(true, iso(NOW + 4 * D)));
+    expect(run(NOW, ON)).toMatch(/would send/);
+    const again = run(NOW + 1 * H, ON);
+    expect(again).toMatch(/LOGIN-ALARM \(expiring\) but within re-alert cooldown/);
+    expect(again).not.toMatch(/would send/);
+    expect(run(NOW + 25 * H, ON)).toMatch(/would send/);
+  });
+
+  it('expiring -> expired alerts immediately, ignoring the daily cooldown', () => {
+    fakeAuthStatus(authJson(true, iso(NOW + 4 * D)));
+    expect(run(NOW, ON)).toMatch(/is expiring/);
+    fakeAuthStatus(authJson(false, null), 1);
+    const out = run(NOW + 1 * H, ON);
+    expect(out).toMatch(/LOGIN-ALARM: Claude CLI login is expired/);
+    expect(out).toMatch(/would send/);
+  });
+
+  it('expired: re-alerts on the 4h cadence, not the daily one', () => {
+    fakeAuthStatus(authJson(false, null), 1);
+    expect(run(NOW, ON)).toMatch(/would send/);
+    expect(run(NOW + 2 * H, ON)).not.toMatch(/would send/);
+    expect(run(NOW + 5 * H, ON)).toMatch(/would send/);
+  });
+
+  it('renewed login clears the state, so the next expiry warns again from scratch', () => {
+    fakeAuthStatus(authJson(true, iso(NOW + 4 * D)));
+    expect(run(NOW, ON)).toMatch(/would send/);
+    fakeAuthStatus(authJson(true, iso(NOW + 28 * D)));
+    expect(run(NOW + 1 * H, ON)).toMatch(/LOGIN-CHECK OK/);
+    expect(existsSync(loginStateFile)).toBe(false);
+    fakeAuthStatus(authJson(true, iso(NOW + 4 * D)));
+    expect(run(NOW + 2 * H, ON)).toMatch(/would send/);
+  });
+
+  it('unreadable CLI answer: quiet the first time, alerts that the check is broken if it repeats', () => {
+    fakeAuthStatus('Error: something went wrong\n', 1);
+    const first = run(NOW, ON);
+    expect(first).toMatch(/could not read the login state \(first time\)/);
+    expect(first).not.toMatch(/would send/);
+    const second = run(NOW + 1 * H, ON);
+    expect(second).toMatch(/LOGIN-ALARM: Claude CLI login is unknown/);
+    expect(second).toMatch(/DRY-RUN: text: .*NO está funcionando/);
+  });
+
+  it('an end date in a format it cannot parse is reported, never read as healthy', () => {
+    fakeAuthStatus(authJson(true, 'next Tuesday'));
+    run(NOW, ON);
+    const out = run(NOW + 1 * H, ON);
+    expect(out).toMatch(/DRY-RUN: text: .*no pude interpretar la fecha.*next Tuesday/);
+    expect(out).not.toMatch(/LOGIN-CHECK OK/);
+  });
+
+  it('no claude CLI on the machine: visible SKIP, no alert, heartbeat logic unaffected', () => {
+    const out = run(NOW, ON); // fakeClaude was never created
+    expect(out).toMatch(/LOGIN-CHECK SKIP: claude CLI not found/);
+    expect(out).not.toMatch(/would send/);
+    expect(out).toMatch(/\bOK: orquestador/);
+  });
+
+  it('a .user-stop on the target does not silence the fleet-wide login warning', () => {
+    writeFileSync(userStopFile, 'stopped via siriusos stop');
+    fakeAuthStatus(authJson(true, iso(NOW + 2 * D)));
+    const out = run(NOW, ON);
+    expect(out).toMatch(/LOGIN-ALARM: Claude CLI login is expiring/);
+    expect(out).toMatch(/SKIP:.*user-stop/);
+  });
+
+  it('a missing heartbeat file does not silence it either', () => {
+    rmSync(hbFile);
+    fakeAuthStatus(authJson(false, null), 1);
+    const out = run(NOW, ON);
+    expect(out).toMatch(/LOGIN-ALARM: Claude CLI login is expired/);
+    expect(out).toMatch(/SKIP: heartbeat file missing/);
+  });
+
+  it('expired login + wedged target: ONE alert (the login one), not a second wedge message', () => {
+    writeHb('[watchdog] orquestador alive — idle session');
+    writeFileSync(sessionSeenFile, String(HB_EPOCH - 10 * H));
+    writeFileSync(stdoutFile, 'Login reached its time limit · Please run /login\n');
+    fakeAuthStatus(authJson(false, null), 1);
+    const out = run(NOW, ON);
+    expect(out.match(/DRY-RUN: text:/g)).toHaveLength(1);
+    expect(out).toMatch(/SKIP: orquestador session is .* already alerted by the login check/);
+  });
+});
+
