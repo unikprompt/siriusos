@@ -25,6 +25,11 @@
 #     same as a crash, and the two need DIFFERENT fixes (start vs restart --fresh),
 #     which the alert messages spell out.
 #
+# A THIRD, FLEET-WIDE CHECK runs first and independently of the target's state:
+#  3. LOGIN — the Claude CLI login has an end date. When it passes, every Claude
+#     agent stays alive and dies on each turn. `claude auth status` reports that
+#     date, so this warns days BEFORE it ends and again the moment it has.
+#
 # Runs every ~30 min via launchd. See README.md for install.
 #
 # DRY RUN: set ORQ_WATCHDOG_DRY_RUN=1 to PRINT the alert instead of sending it.
@@ -112,6 +117,178 @@ epoch_to_iso() {  # epoch seconds -> ISO-8601 UTC
   date -u -r "$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null \
     || date -u -d "@$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null
 }
+
+# --- Alert transport (shared by the login check and the silence alarm). ---
+send_alert() {  # $1 = message text
+  local msg="$1"
+  if [ "$DRY_RUN" = "1" ]; then
+    log "DRY-RUN: would send Telegram alert (bot/chat from $ALERT_ENV):"
+    log "DRY-RUN: text: $msg"
+    return 0
+  fi
+  local bot chat jq_bin payload
+  bot=$(grep -E "^BOT_TOKEN=" "$ALERT_ENV" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+  chat=$(grep -E "^CHAT_ID=" "$ALERT_ENV" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+  if [ -z "$bot" ] || [ -z "$chat" ]; then
+    log "ERROR: no BOT_TOKEN/CHAT_ID in $ALERT_ENV — cannot alert."
+    return 1
+  fi
+  jq_bin="$(command -v jq)"
+  if [ -n "$jq_bin" ]; then
+    payload=$(printf '{"chat_id": %s, "text": %s}' "$chat" "$(printf '%s' "$msg" | "$jq_bin" -Rs .)")
+  else
+    payload=$(TEXT="$msg" CHAT="$chat" python3 -c 'import json,os; print(json.dumps({"chat_id": int(os.environ["CHAT"]), "text": os.environ["TEXT"]}))')
+  fi
+  curl -sS --max-time 10 "https://api.telegram.org/bot${bot}/sendMessage" \
+    -H "Content-Type: application/json" -d "$payload" >> "$LOG_FILE" 2>&1
+}
+
+# --- Claude CLI login: warn BEFORE it ends, and say so the moment it has. ---
+# The subscription login has an end date and using Claude Code does not extend
+# it. It ended on 2026-11-27 (fleet down 4 days) and again on 2026-12-29, ~28
+# days after the re-login. Both times the first notice was a dead fleet: the
+# wedge signal below needs WEDGE_HOURS of silence before it speaks, and it only
+# watches $TARGET. `claude auth status` exposes the end date (loginExpiresAt,
+# "latest expected end date", CLI >= 2.1.318), so read it and warn ahead.
+# This runs BEFORE the heartbeat guards on purpose: it is about the whole fleet,
+# not $TARGET, so a missing heartbeat or a .user-stop must not silence it.
+LOGIN_CHECK="${ORQ_WATCHDOG_LOGIN_CHECK:-1}"
+# loginExpiresAt is the LATEST expected end. `claude auth status --text` shows
+# the real window ("Sign-in ends: between 2027-01-25 and 2027-01-28"): it can
+# end up to ~3 days earlier. 7 days before the latest date is therefore at
+# least ~4 days before the earliest one.
+LOGIN_WARN_DAYS="${ORQ_WATCHDOG_LOGIN_WARN_DAYS:-7}"
+LOGIN_WARN_SECONDS=$(( LOGIN_WARN_DAYS * 86400 ))
+# While "expiring", remind once a day. While "expired", use REALERT_HOURS.
+LOGIN_REALERT_HOURS="${ORQ_WATCHDOG_LOGIN_REALERT_HOURS:-24}"
+LOGIN_REALERT_SECONDS=$(( LOGIN_REALERT_HOURS * 3600 ))
+# "<verdict> <epoch of last alert>" — the throttle, and the previous verdict.
+LOGIN_STATE_FILE="${ORQ_WATCHDOG_LOGIN_STATE_FILE:-$ROOT/silence-watchdog-login.state}"
+LOGIN_CLI_TIMEOUT="${ORQ_WATCHDOG_LOGIN_CLI_TIMEOUT:-20}"
+# launchd's PATH does not include ~/.local/bin, where the native installer puts
+# the CLI, so fall back to it explicitly.
+CLAUDE_BIN="${ORQ_WATCHDOG_CLAUDE_BIN:-}"
+LOGIN_VERDICT="skipped"   # skipped | ok | expiring | expired | unknown
+
+login_exp_to_epoch() {  # loginExpiresAt as printed (quoted ISO, or a number) -> epoch seconds
+  local v="$1" n
+  v="${v#\"}"; v="${v%\"}"
+  case "$v" in
+    ''|*[!0-9.]*) ;;                        # not a bare number -> parse as a date
+    *) n="${v%%.*}"
+       [ "${#n}" -ge 12 ] && n="${n%???}"   # epoch milliseconds -> seconds
+       echo "$n"; return 0 ;;
+  esac
+  # ISO-8601: drop fractional seconds, normalise a +00:00 offset to Z. A bare
+  # date is read as the START of that UTC day (the conservative end).
+  v=$(printf '%s' "$v" | sed -E 's/\.[0-9]+//; s/\+00:?00$/Z/')
+  case "$v" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) v="${v}T00:00:00Z" ;;
+  esac
+  # Accept ONLY the strict UTC shape. GNU `date -d` (the fallback inside
+  # iso_to_epoch on Linux) happily parses free text such as "next Tuesday", so
+  # without this guard an unexpected value would be read as a healthy login
+  # there, while BSD date rejects it: same input, opposite verdicts.
+  case "$v" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+    *) return 1 ;;
+  esac
+  iso_to_epoch "$v"
+}
+
+check_login() {
+  [ "$LOGIN_CHECK" = "1" ] || return 0
+  local bin="$CLAUDE_BIN"
+  if [ -z "$bin" ]; then
+    bin=$(command -v claude 2>/dev/null || true)
+    [ -n "$bin" ] || bin="$HOME/.local/bin/claude"
+  fi
+  if [ ! -x "$bin" ]; then
+    log "LOGIN-CHECK SKIP: claude CLI not found ($bin) — set ORQ_WATCHDOG_CLAUDE_BIN to enable the login check."
+    return 0
+  fi
+
+  # The exit code is not the signal (a logged-out CLI may exit non-zero and still
+  # print the JSON). perl's alarm bounds a hung CLI; macOS ships no `timeout`.
+  local json
+  if command -v perl >/dev/null 2>&1; then
+    json=$(perl -e 'alarm shift; exec @ARGV' "$LOGIN_CLI_TIMEOUT" "$bin" auth status --json 2>/dev/null)
+  else
+    json=$("$bin" auth status --json 2>/dev/null)
+  fi
+
+  local logged exp_raw exp_epoch="" exp_iso left verdict msg
+  logged=$(printf '%s' "$json" | sed -n -E 's/.*"loggedIn"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | head -1)
+  exp_raw=$(printf '%s' "$json" | sed -n -E 's/.*"loginExpiresAt"[[:space:]]*:[[:space:]]*("[^"]*"|[0-9][0-9.]*|null).*/\1/p' | head -1)
+
+  if [ -z "$logged" ]; then
+    verdict="unknown"
+    msg="⚠️ Watchdog: no pude leer el estado del login de Claude CLI ('claude auth status' no devolvió el campo loggedIn). El aviso previo al vencimiento del login NO está funcionando. Revisá scripts/self-healing/orq-silence-watchdog.sh."
+  elif [ "$logged" = "false" ]; then
+    verdict="expired"
+    msg="⚠️ Watchdog: el LOGIN de Claude CLI está vencido ('claude auth status' dice loggedIn=false). Todos los agentes Claude fallan en cada turno hasta que se renueve; un restart sin hacer el login NO lo arregla. Acción: en la terminal de esta Mac corré 'claude auth login' y después verificá que los agentes respondan (si siguen mudos: siriusos restart <agente>)."
+  else
+    case "$exp_raw" in
+      ''|null)
+        log "LOGIN-CHECK OK: logged in, the CLI reports no end date (token/API-key auth, or a CLI older than 2.1.318)."
+        rm -f "$LOGIN_STATE_FILE" 2>/dev/null || true
+        LOGIN_VERDICT="ok"
+        return 0 ;;
+    esac
+    exp_epoch=$(login_exp_to_epoch "$exp_raw" || true)
+    case "$exp_epoch" in ''|*[!0-9]*) exp_epoch="" ;; esac
+    if [ -z "$exp_epoch" ]; then
+      verdict="unknown"
+      msg="⚠️ Watchdog: no pude interpretar la fecha de vencimiento del login de Claude CLI (loginExpiresAt=$(printf '%s' "$exp_raw" | cut -c1-60)). El aviso previo al vencimiento NO está funcionando. Revisá login_exp_to_epoch en scripts/self-healing/orq-silence-watchdog.sh."
+    else
+      left=$(( exp_epoch - NOW ))
+      exp_iso=$(epoch_to_iso "$exp_epoch" || echo "?")
+      if [ "$left" -gt "$LOGIN_WARN_SECONDS" ]; then
+        log "LOGIN-CHECK OK: Claude CLI login ends $exp_iso at the latest ($(( left / 86400 ))d left, warning at ${LOGIN_WARN_DAYS}d)."
+        rm -f "$LOGIN_STATE_FILE" 2>/dev/null || true
+        LOGIN_VERDICT="ok"
+        return 0
+      fi
+      verdict="expiring"
+      if [ "$left" -gt 0 ]; then
+        msg="⏳ Watchdog: el login de Claude CLI vence en $(( left / 86400 ))d $(( (left % 86400) / 3600 ))h (a más tardar $exp_iso). Cuando venza, TODOS los agentes Claude dejan de responder. Acción: renovalo antes con 'claude auth login' en la terminal de esta Mac."
+      else
+        msg="⏳ Watchdog: el login de Claude CLI puede vencer en cualquier momento (la fecha esperada, $exp_iso, ya pasó). Cuando venza, TODOS los agentes Claude dejan de responder. Acción: renovalo ya con 'claude auth login' en la terminal de esta Mac."
+      fi
+    fi
+  fi
+  LOGIN_VERDICT="$verdict"
+
+  local prev prev_verdict prev_alert realert since
+  prev=$(cat "$LOGIN_STATE_FILE" 2>/dev/null || echo "")
+  prev_verdict="${prev%% *}"
+  prev_alert="${prev##* }"
+  case "$prev_alert" in ''|*[!0-9]*) prev_alert=0 ;; esac
+
+  # One unreadable answer can be a hiccup (CLI mid-update, a timeout). Only a
+  # SECOND consecutive one is a broken monitor worth an alert.
+  if [ "$verdict" = "unknown" ] && [ "$prev_verdict" != "unknown" ]; then
+    echo "unknown 0" > "$LOGIN_STATE_FILE" 2>/dev/null || true
+    log "LOGIN-CHECK: could not read the login state (first time) — alerting if it repeats on the next run."
+    return 0
+  fi
+
+  realert="$LOGIN_REALERT_SECONDS"
+  [ "$verdict" = "expired" ] && realert="$REALERT_SECONDS"
+  since=$(( NOW - prev_alert ))
+  # A CHANGE of verdict (expiring -> expired) always alerts; the cooldown only
+  # throttles repeats of the same one.
+  if [ "$prev_verdict" = "$verdict" ] && [ "$prev_alert" -gt 0 ] && [ "$since" -lt "$realert" ]; then
+    log "LOGIN-ALARM ($verdict) but within re-alert cooldown ($(( realert / 3600 ))h) — not re-sending."
+    return 0
+  fi
+  log "LOGIN-ALARM: Claude CLI login is $verdict. Alerting Mario (dry_run=$DRY_RUN)."
+  if send_alert "$msg"; then
+    echo "$verdict $NOW" > "$LOGIN_STATE_FILE" 2>/dev/null || true
+  fi
+  return 0
+}
+check_login
 
 # --- Guard: no heartbeat file. Ambiguous (never started / fresh) -> quiet. ---
 if [ ! -f "$HB_FILE" ]; then
@@ -239,7 +416,12 @@ elif [ "$WEDGE_STALE" -gt "$WEDGE_SECONDS" ]; then
   # WEDGED: the daemon keeps the heartbeat fresh, but the session has not run a
   # cycle in a long time (only [watchdog] fillers). Alive but stuck.
   SESSION_SEEN_ISO=$(epoch_to_iso "$SESSION_SEEN" || echo "?")
-  if login_expired; then
+  if login_expired && [ "$LOGIN_VERDICT" = "expired" ]; then
+    # The login check above already alerted this exact cause from the CLI itself.
+    # A second, differently-worded message every few hours adds nothing.
+    log "SKIP: $TARGET session is ${WEDGE_STALE_H}h stale because the Claude CLI login expired — already alerted by the login check."
+    exit 0
+  elif login_expired; then
     # Same symptom, different cause and a different fix: every turn dies at the
     # login prompt, so a restart (fresh or not) changes nothing until the operator
     # logs in again. And it is fleet-wide, not specific to $TARGET.
@@ -262,31 +444,8 @@ if [ "$LAST_ALERT" -gt 0 ] && [ "$SINCE_ALERT" -lt "$REALERT_SECONDS" ]; then
   exit 0
 fi
 
-send_alert() {
-  if [ "$DRY_RUN" = "1" ]; then
-    log "DRY-RUN: would send Telegram alert (bot/chat from $ALERT_ENV):"
-    log "DRY-RUN: text: $MSG"
-    return 0
-  fi
-  local bot chat jq_bin payload
-  bot=$(grep -E "^BOT_TOKEN=" "$ALERT_ENV" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
-  chat=$(grep -E "^CHAT_ID=" "$ALERT_ENV" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
-  if [ -z "$bot" ] || [ -z "$chat" ]; then
-    log "ERROR: no BOT_TOKEN/CHAT_ID in $ALERT_ENV — cannot alert."
-    return 1
-  fi
-  jq_bin="$(command -v jq)"
-  if [ -n "$jq_bin" ]; then
-    payload=$(printf '{"chat_id": %s, "text": %s}' "$chat" "$(printf '%s' "$MSG" | "$jq_bin" -Rs .)")
-  else
-    payload=$(TEXT="$MSG" CHAT="$chat" python3 -c 'import json,os; print(json.dumps({"chat_id": int(os.environ["CHAT"]), "text": os.environ["TEXT"]}))')
-  fi
-  curl -sS --max-time 10 "https://api.telegram.org/bot${bot}/sendMessage" \
-    -H "Content-Type: application/json" -d "$payload" >> "$LOG_FILE" 2>&1
-}
-
 log "ALARM: $TARGET (heartbeat ${STALE_H}h / last self-written status ${WEDGE_STALE_H}h). Alerting Mario (dry_run=$DRY_RUN)."
-if send_alert; then
+if send_alert "$MSG"; then
   echo "$NOW" > "$STATE_FILE" 2>/dev/null || true
 fi
 exit 0
