@@ -396,11 +396,17 @@ describe('orq-silence-watchdog: Claude CLI login expiry', () => {
   });
 
   it('an end date in a format it cannot parse is reported, never read as healthy', () => {
-    fakeAuthStatus(authJson(true, 'next Tuesday'));
-    run(NOW, ON);
-    const out = run(NOW + 1 * H, ON);
-    expect(out).toMatch(/DRY-RUN: text: .*no pude interpretar la fecha.*next Tuesday/);
-    expect(out).not.toMatch(/LOGIN-CHECK OK/);
+    // "next Tuesday" and "tomorrow" are valid input for GNU `date -d` (Linux CI)
+    // and garbage for BSD date (macOS): the verdict must not depend on which.
+    for (const value of ['next Tuesday', 'tomorrow', '2027-01-28T01:02:55-05:00', '28/01/2027']) {
+      rmSync(loginStateFile, { force: true });
+      fakeAuthStatus(authJson(true, value));
+      run(NOW, ON);
+      const out = run(NOW + 1 * H, ON);
+      expect(out, value).toMatch(/DRY-RUN: text: .*no pude interpretar la fecha/);
+      expect(out, value).toContain(value);
+      expect(out, value).not.toMatch(/LOGIN-CHECK OK/);
+    }
   });
 
   it('no claude CLI on the machine: visible SKIP, no alert, heartbeat logic unaffected', () => {

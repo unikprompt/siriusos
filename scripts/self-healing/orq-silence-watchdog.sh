@@ -185,6 +185,14 @@ login_exp_to_epoch() {  # loginExpiresAt as printed (quoted ISO, or a number) ->
   case "$v" in
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) v="${v}T00:00:00Z" ;;
   esac
+  # Accept ONLY the strict UTC shape. GNU `date -d` (the fallback inside
+  # iso_to_epoch on Linux) happily parses free text such as "next Tuesday", so
+  # without this guard an unexpected value would be read as a healthy login
+  # there, while BSD date rejects it: same input, opposite verdicts.
+  case "$v" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+    *) return 1 ;;
+  esac
   iso_to_epoch "$v"
 }
 
